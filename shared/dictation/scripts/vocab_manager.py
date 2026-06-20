@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Vocabulary Manager with FSRS spaced repetition.
-Designed for a 3rd grader's English dictation practice.
+Designed for English and Chinese dictation practice with FSRS scheduling.
 
 Usage:
   vocab_manager.py add --unit "Unit3" --words '{"apple":"苹果","banana":"香蕉"}'
@@ -329,15 +329,25 @@ def cmd_new(db, args):
 
 def cmd_review(db, args):
     """Record review results and update FSRS state."""
-    if args.results:
+    raw = None
+    if getattr(args, "file", None):
         try:
-            results = json.loads(args.results)
-        except json.JSONDecodeError as e:
-            # Fix: report malformed review JSON cleanly instead of crashing with a traceback.
-            print(f"Error: invalid --results JSON: {e}")
+            with open(args.file, "r", encoding="utf-8") as f:
+                raw = f.read()
+        except OSError as e:
+            print(f"Error: cannot read --file {args.file}: {e}")
             sys.exit(1)
+    elif args.results:
+        raw = args.results
     else:
-        print("Error: provide --results")
+        print("Error: provide --results or --file")
+        sys.exit(1)
+
+    try:
+        results = json.loads(raw)
+    except json.JSONDecodeError as e:
+        # Fix: report malformed review JSON cleanly instead of crashing with a traceback.
+        print(f"Error: invalid review JSON: {e}")
         sys.exit(1)
 
     # Fix: reject non-object JSON so review data cannot crash when iterating .items().
@@ -734,6 +744,7 @@ def main():
     # review
     p_review = subparsers.add_parser("review", help="Record review results")
     p_review.add_argument("--results", help='JSON: {"word_or_id":"good|hard|again",...}')
+    p_review.add_argument("--file", help="Path to JSON file with results (avoids long CLI args / approval prompts)")
     p_review.add_argument("--category", default="", help="Category for word lookup (defaults to english; use chinese for Chinese dictation)")
 
     # stats

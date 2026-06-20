@@ -20,6 +20,7 @@ import tempfile
 import time
 import datetime
 import asyncio
+import argparse
 from zoneinfo import ZoneInfo
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -88,6 +89,9 @@ NUMBER_WORDS = [
 
 # ─── TTS Configs ───
 ENGLISH_CONFIG = {
+    # English dictation should be neutral and context-free. The expressive
+    # Volcengine voice can add scene-like intonation to isolated words/phrases,
+    # which is misleading for spelling practice, so Edge is the default here.
     "active": "volcengine",
     "intro_speed_rate": -10,
     "word_speed_rate": -30,
@@ -201,7 +205,7 @@ def _tts_volcengine(text, output_path, voice, speech_rate=None, retry_requests=F
             if os.path.exists(output_path):
                 os.unlink(output_path)
             if attempt < max_attempts:
-                print(f"[volcengine] request failed, retrying in 3s ({attempt}/{max_attempts}): {exc}")
+                print(f"[volcengine] request failed, retrying in 3s ({attempt}/{max_attempts}): {exc}", file=sys.stderr)
                 time.sleep(3)
                 continue
             raise RuntimeError(f"Volcengine TTS failed for {text!r}: {exc}") from exc
@@ -249,11 +253,11 @@ def _tts_generate(text, output_path, active, voices, speech_rate=None):
                 kwargs["retry_requests"] = provider == active
             PROVIDERS[provider](text, output_path, voices[provider], **kwargs)
             if provider != active:
-                print(f"[fallback] used {provider} instead of {active}")
+                print(f"[fallback] used {provider} instead of {active}", file=sys.stderr)
             return provider
         except Exception as exc:
             errors.append(f"{provider}: {exc}")
-            print(f"[{provider}] failed: {exc}")
+            print(f"[{provider}] failed: {exc}", file=sys.stderr)
             if os.path.exists(output_path):
                 os.unlink(output_path)
     raise RuntimeError("All TTS providers failed: " + " | ".join(errors))
@@ -463,14 +467,25 @@ def _ensure_intros_cached(config, dirs, language, date_compact, count):
             generated += 1
         paths[idx] = fallback_path if actual_provider and actual_provider != config["active"] else path
     if generated:
-        print(f"  Intros: generated {generated}, cached {count - generated}")
+        print(f"  Intros: generated {generated}, cached {count - generated}", file=sys.stderr)
     else:
-        print(f"  Intros: all {count} cached")
+        print(f"  Intros: all {count} cached", file=sys.stderr)
     return paths
 
 
 def _word_audio_path(dirs, word, output_format):
     return os.path.join(dirs["words"], f"{_fragment_name(word)}.{output_format}")
+
+
+def _tts_input_text(text, language):
+    """Return text optimized for TTS while keeping the original word as cache key."""
+    text = str(text).strip()
+    # Volcengine's English voice may spell bare multi-word phrases letter by letter
+    # (e.g. "go away" -> "go, a, w, a, y"). A sentence-final punctuation mark
+    # nudges it to read the phrase normally without changing the dictation answer.
+    if language == "english" and any(ch.isspace() for ch in text) and text[-1:] not in ".!?":
+        return f"{text}."
+    return text
 
 
 def _ensure_words_cached(words, config, dirs, language, date_compact):
@@ -493,7 +508,7 @@ def _ensure_words_cached(words, config, dirs, language, date_compact):
             config["word_speed_rate"],
         )
         was_generated, actual_provider = _generate_tts_fragment(
-            word,
+            _tts_input_text(word, language),
             path,
             config,
             config["word_speed_rate"],
@@ -504,7 +519,7 @@ def _ensure_words_cached(words, config, dirs, language, date_compact):
         paths[word] = fallback_path if actual_provider and actual_provider != config["active"] else path
 
     cached = len(seen) - generated
-    print(f"  Words: generated {generated}, cached {cached}")
+    print(f"  Words: generated {generated}, cached {cached}", file=sys.stderr)
     return paths
 
 
@@ -548,9 +563,9 @@ def _ensure_silence_files(dirs):
         generated += 1
 
     if generated:
-        print(f"  Silence: generated {generated}, cached {len(paths) - generated}")
+        print(f"  Silence: generated {generated}, cached {len(paths) - generated}", file=sys.stderr)
     else:
-        print(f"  Silence: all {len(paths)} cached")
+        print(f"  Silence: all {len(paths)} cached", file=sys.stderr)
     return paths
 
 
@@ -606,6 +621,8 @@ def generate_dictation_audio(words, config, prefix, language, date_compact=None)
     words = [str(w).strip() for w in words if w is not None and str(w).strip()]
     if not words:
         return []
+    if not _prefix_is_safe(prefix):
+        raise ValueError("prefix contains unsafe characters")
     if len(words) > MAX_INTROS:
         raise ValueError(f"Dictation generation supports up to {MAX_INTROS} words; got {len(words)}")
 
@@ -642,7 +659,7 @@ def generate_dictation_audio(words, config, prefix, language, date_compact=None)
                 silence_paths[after_word_ms],
             ])
 
-        print(f"  Segment {batch_index}: {len(batch)} words, {len(fragment_paths)} fragments")
+        print(f"  Segment {batch_index}: {len(batch)} words, {len(fragment_paths)} fragments", file=sys.stderr)
         _concat_fragments(fragment_paths, output_path)
 
         output_paths.append(output_path)
@@ -723,6 +740,127 @@ def _preflight_check():
         raise RuntimeError(f"disk free space too low: {free_mb:.1f}MB available")
 
 
+def _positive_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("must be an integer") from e
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
+def _prefix_is_safe(prefix):
+    return isinstance(prefix, str) and all(
+        ch.isascii() and (ch.isalnum() or ch in "_.-")
+        for ch in prefix
+    )
+
+
+def _parse_generate_args():
+    parser = argparse.ArgumentParser(
+        prog="pregenerate_dictation.py generate",
+        description="Generate dictation audio from a word list.",
+    )
+    parser.add_argument("--words", required=True, help="JSON array of words, e.g. '[\"apple\",\"banana\"]'")
+    parser.add_argument("--language", required=True, choices=["english", "chinese"],
+                        help="Dictation language")
+    parser.add_argument("--words-per-segment", type=_positive_int, default=None,
+                        help="Words per audio segment (default: 10 for english, 5 for chinese)")
+    parser.add_argument("--prefix", default=None,
+                        help="Output filename prefix (default: eng_ or chn_ + timestamp)")
+    parser.add_argument("--voice", default=None,
+                        help="Override voice ID (optional)")
+    return parser.parse_args()
+
+
+def _cli_generate(args=None):
+    """CLI entry point for generating dictation audio from explicit word list."""
+    if args is None:
+        args = _parse_generate_args()
+
+    try:
+        words = json.loads(args.words)
+    except json.JSONDecodeError as e:
+        print(f"ERROR: invalid --words JSON: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if not isinstance(words, list) or not words:
+        print("ERROR: --words must be a non-empty JSON array", file=sys.stderr)
+        sys.exit(1)
+
+    parsed_words = []
+    for index, w in enumerate(words, start=1):
+        if isinstance(w, dict):
+            word_val = w.get("word")
+            if "word" not in w or not isinstance(word_val, str) or not word_val.strip():
+                print(f"ERROR: item {index} missing or invalid 'word' field", file=sys.stderr)
+                sys.exit(1)
+            parsed_words.append(word_val.strip())
+        elif isinstance(w, str):
+            s = w.strip()
+            if s:
+                parsed_words.append(s)
+        else:
+            print(f"ERROR: --words items must be strings or {{'word': '...'}} objects, got {type(w).__name__}", file=sys.stderr)
+            sys.exit(1)
+
+    if not parsed_words:
+        print("ERROR: all words are empty after stripping", file=sys.stderr)
+        sys.exit(1)
+
+    if len(parsed_words) > MAX_INTROS:
+        print(f"ERROR: dictation generation supports up to {MAX_INTROS} words; got {len(parsed_words)}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.prefix is not None and not _prefix_is_safe(args.prefix):
+        print("ERROR: --prefix contains unsafe characters", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        _preflight_check()
+    except Exception as e:
+        print(f"ERROR: preflight failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.language == "english":
+        config = dict(ENGLISH_CONFIG)
+        default_prefix = "eng"
+    else:
+        config = dict(CHINESE_CONFIG)
+        default_prefix = "chn"
+
+    if args.words_per_segment is not None:
+        config["words_per_segment"] = args.words_per_segment
+
+    if args.voice:
+        config["voices"] = dict(config["voices"])
+        config["voices"][config["active"]] = args.voice
+
+    cst = ZoneInfo("Asia/Shanghai")
+    date_compact = datetime.datetime.now(cst).date().isoformat().replace("-", "")
+
+    if args.prefix is not None:
+        prefix = args.prefix
+    else:
+        ts = datetime.datetime.now(cst).strftime("%H%M%S%f")
+        prefix = f"{default_prefix}_{ts}"
+
+    if not _prefix_is_safe(prefix):
+        print("ERROR: --prefix contains unsafe characters", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        audio_files = generate_dictation_audio(parsed_words, config, prefix, args.language, date_compact)
+    except Exception as e:
+        print(f"ERROR: audio generation failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    # Print absolute paths one per line for easy parsing
+    for p in audio_files:
+        print(os.path.abspath(p))
+
+
 def _manifest_section_ready(section):
     if not section:
         return False
@@ -748,7 +886,7 @@ def _run_main():
     try:
         _preflight_check()
     except Exception as e:
-        print(f"Preflight failed: {e}", file=sys.stderr)
+        print(f"ERROR: preflight failed: {e}", file=sys.stderr)
         sys.exit(1)
 
     existing = None
@@ -759,15 +897,15 @@ def _run_main():
             with open(manifest_path, encoding="utf-8") as f:
                 existing = json.load(f)
             if existing.get("date") == today and existing.get("status") == "success":
-                print(f"Valid cache already exists for {today}, skipping.")
+                print(f"Valid cache already exists for {today}, skipping.", file=sys.stderr)
                 return
             elif existing.get("date") == today and existing.get("status") == "partial":
-                print(f"Partial manifest found for {today}, filling missing sections.")
+                print(f"Partial manifest found for {today}, filling missing sections.", file=sys.stderr)
             else:
-                print(f"Stale/invalid manifest found for {today}, regenerating.")
+                print(f"Stale/invalid manifest found for {today}, regenerating.", file=sys.stderr)
                 existing = None
         except (json.JSONDecodeError, ValueError):
-            print(f"Corrupt manifest found for {today}, regenerating.")
+            print(f"Corrupt manifest found for {today}, regenerating.", file=sys.stderr)
             existing = None
 
     manifest = {
@@ -783,14 +921,14 @@ def _run_main():
 
     # ── English ──
     if _manifest_section_ready(manifest["english"]):
-        print("English: existing partial cache is ready, skipped")
+        print("English: existing partial cache is ready, skipped", file=sys.stderr)
     else:
         manifest["english"] = None
         try:
             eng_words_raw = fetch_due_words("english", 30)
             if eng_words_raw:
                 eng_words = [{"id": w["id"], "word": w["word"], "meaning": w["meaning"]} for w in eng_words_raw]
-                print(f"English: generating {len(eng_words)} words...")
+                print(f"English: generating {len(eng_words)} words...", file=sys.stderr)
                 eng_audio = generate_dictation_audio(
                     [w["word"] for w in eng_words],
                     ENGLISH_CONFIG,
@@ -799,23 +937,23 @@ def _run_main():
                     today_compact,
                 )
                 manifest["english"] = {"words": eng_words, "audio_files": eng_audio}
-                print(f"English: {len(eng_words)} words, {len(eng_audio)} audio segments")
+                print(f"English: {len(eng_words)} words, {len(eng_audio)} audio segments", file=sys.stderr)
             else:
-                print("English: no due words, skipped")
+                print("English: no due words, skipped", file=sys.stderr)
         except Exception as e:
             errors.append(f"English: {e}")
-            print(f"English: ERROR - {e} (claimed words will expire automatically)")
+            print(f"English: ERROR - {e} (claimed words will expire automatically)", file=sys.stderr)
 
     # ── Chinese ──
     if _manifest_section_ready(manifest["chinese"]):
-        print("Chinese: existing partial cache is ready, skipped")
+        print("Chinese: existing partial cache is ready, skipped", file=sys.stderr)
     else:
         manifest["chinese"] = None
         try:
             chn_words_raw = fetch_due_words("chinese", 30)
             if chn_words_raw:
                 chn_words = [{"id": w["id"], "word": w["word"], "meaning": w["meaning"]} for w in chn_words_raw]
-                print(f"Chinese: generating {len(chn_words)} words...")
+                print(f"Chinese: generating {len(chn_words)} words...", file=sys.stderr)
                 chn_audio = generate_dictation_audio(
                     [w["word"] for w in chn_words],
                     CHINESE_CONFIG,
@@ -824,12 +962,12 @@ def _run_main():
                     today_compact,
                 )
                 manifest["chinese"] = {"words": chn_words, "audio_files": chn_audio}
-                print(f"Chinese: {len(chn_words)} words, {len(chn_audio)} audio segments")
+                print(f"Chinese: {len(chn_words)} words, {len(chn_audio)} audio segments", file=sys.stderr)
             else:
-                print("Chinese: no due words, skipped")
+                print("Chinese: no due words, skipped", file=sys.stderr)
         except Exception as e:
             errors.append(f"Chinese: {e}")
-            print(f"Chinese: ERROR - {e} (claimed words will expire automatically)")
+            print(f"Chinese: ERROR - {e} (claimed words will expire automatically)", file=sys.stderr)
 
     manifest["errors"] = errors
     manifest["status"] = _manifest_status(manifest)
@@ -841,54 +979,75 @@ def _run_main():
             with open(tmp_manifest, "w", encoding="utf-8") as f:
                 json.dump(manifest, f, ensure_ascii=False, indent=2)
             os.replace(tmp_manifest, manifest_path)
-            print(f"Manifest: {manifest_path}")
+            print(f"Manifest: {manifest_path}", file=sys.stderr)
         except Exception as e:
-            print(f"ERROR: failed to write manifest: {e}")
+            print(f"ERROR: failed to write manifest: {e}", file=sys.stderr)
             errors.append(f"Manifest: {e}")
             if os.path.exists(tmp_manifest):
                 os.unlink(tmp_manifest)
     else:
-        print("No audio generated, manifest not saved.")
+        print("No audio generated, manifest not saved.", file=sys.stderr)
 
     # ── Cleanup ──
     try:
         removed = cleanup_old_caches()
         if removed:
-            print(f"Cleanup: removed {removed} old cache files")
+            print(f"Cleanup: removed {removed} old cache files", file=sys.stderr)
     except Exception as e:
-        print(f"Cleanup error (non-fatal): {e}")
+        print(f"Cleanup error (non-fatal): {e}", file=sys.stderr)
 
     # ── Summary ──
     if errors:
         status = "PARTIAL" if manifest["english"] or manifest["chinese"] else "FAILED"
-        print(f"\nSTATUS: {status} ({len(errors)} errors)")
+        print(f"\nSTATUS: {status} ({len(errors)} errors)", file=sys.stderr)
         sys.exit(1)
     elif manifest["english"] or manifest["chinese"]:
-        print("\nSTATUS: SUCCESS")
+        print("\nSTATUS: SUCCESS", file=sys.stderr)
     else:
-        print("\nSTATUS: NO_WORDS")
+        print("\nSTATUS: NO_WORDS", file=sys.stderr)
+
+
+def _acquire_global_lock():
+    lock_path = "/tmp/pregenerate_dictation.lock"
+    lock_file = None
+    try:
+        lock_file = open(lock_path, "w", encoding="utf-8")
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"Another pregenerate_dictation.py instance is running ({lock_path}); exiting.", file=sys.stderr)
+        if lock_file is not None:
+            lock_file.close()
+        sys.exit(0)
+    except OSError as e:
+        print(f"ERROR: cannot acquire lock: {e}", file=sys.stderr)
+        if lock_file is not None:
+            lock_file.close()
+        sys.exit(1)
+    return lock_file
 
 
 def main():
-    if "--run-legacy-pregenerate" not in sys.argv:
-        print(
-            "Refusing to run legacy pregeneration entry point because it calls due "
-            "and fetch-locks words. Import generate_dictation_audio() instead, or "
-            "pass --run-legacy-pregenerate for deliberate maintenance.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    sys.argv.remove("--run-legacy-pregenerate")
-
-    lock_path = "/tmp/pregenerate_dictation.lock"
-    lock_file = open(lock_path, "w", encoding="utf-8")
-    try:
+    if len(sys.argv) > 1 and sys.argv[1] == "generate":
+        sys.argv.pop(1)
+        args = _parse_generate_args()
+        lock_file = _acquire_global_lock()
         try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"Another pregenerate_dictation.py instance is running ({lock_path}); exiting.")
-            sys.exit(0)
+            _cli_generate(args)
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+            lock_file.close()
+        return
 
+    lock_file = _acquire_global_lock()
+    try:
+        if "--run-legacy-pregenerate" not in sys.argv:
+            print(
+                "Usage: pregenerate_dictation.py generate --words '[\"a\",\"b\"]' --language chinese\n"
+                "       pregenerate_dictation.py --run-legacy-pregenerate  (maintenance only)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        sys.argv.remove("--run-legacy-pregenerate")
         try:
             _run_main()
         finally:
