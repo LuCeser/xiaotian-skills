@@ -18,7 +18,7 @@ Runtime data and credentials must come from environment variables or a local `.e
 1. Read the configured English profile file if `DICTATION_ENGLISH_PROFILE` is set.
 2. If the profile says the current unit range is uncertain and the user did not specify a range, ask the caregiver to confirm the allowed unit range before calling `due`.
 3. Use `due` for normal review. Use `list --unit` only when the user explicitly requests a full unit.
-4. Generate audio with `pregenerate_dictation.py generate`.
+4. Generate TTS 1.0 split-and-concatenated audio with `pregenerate_dictation.py generate`.
 5. Wait for all student results for the current session, then submit one `review`.
 6. Answer with a concise summary of correct words and words needing review.
 
@@ -30,7 +30,7 @@ Runtime data and credentials must come from environment variables or a local `.e
 | Full unit | "all words", "full unit", "Unit X words" | `list --category english --unit "..."` |
 | Range-limited due review | User gives a learned unit boundary | `due --limit N --category english --units "..."` |
 
-Default batch size is 15 words unless the user or profile says otherwise. Default English audio grouping is 10 words per segment to reduce message count.
+Default batch size is 15 words unless the user or profile says otherwise. Generate one final audio file for the complete requested batch; the generator supports up to 30 words per call.
 
 ## Taking Words
 
@@ -61,8 +61,7 @@ Use the CLI subcommand, not dynamic Python execution.
 ```bash
 python3 ../shared/dictation/scripts/pregenerate_dictation.py generate \
   --words '["apple","go away","children"]' \
-  --language english \
-  --words-per-segment 10
+  --language english
 ```
 
 The `--words` argument accepts either a string array or objects with a `word` field. The command prints absolute audio paths on stdout, one per line. Send each generated file as:
@@ -74,6 +73,8 @@ MEDIA:/absolute/path/to/audio.mp3
 When using gateway channels, avoid `execute_code` for audio generation because approval UI may not be visible to the user. Use the CLI command above.
 
 For TTS details and gateway pitfalls, read `references/tts-and-gateway.md`.
+
+The default `fragments` mode uses TTS 1.0. Generate the opening, item numbers, and closing at normal speed; generate each target as one slow paired utterance such as `apple. apple.`; insert deterministic silence; then concatenate everything into one final file. Use `--generation-mode contextual-segment` only to fall back to the softer TTS 2.0 whole-context behavior.
 
 ## Grading
 
@@ -114,4 +115,3 @@ python3 ../shared/dictation/scripts/vocab_manager.py export --category english
 ```
 
 Treat profile files as supplemental notes; update them if they conflict with live FSRS data and the environment allows edits.
-

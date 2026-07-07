@@ -3,9 +3,9 @@
 Dictation audio generation helpers.
 
 Normal dictation flow imports generate_dictation_audio() after selecting words
-with vocab_manager.py due. The legacy full-script pregeneration entry point is
-kept only for emergency/manual maintenance and is guarded because it claims due
-words through FSRS.
+with vocab_manager.py due. By default, TTS 1.0 generates normal-speed prompts
+and slow paired targets separately, then joins them with deterministic silence.
+The contextual TTS 2.0 whole-segment mode remains available as a fallback.
 """
 
 import base64
@@ -76,8 +76,27 @@ VOLCENGINE_TTS_MODEL = "seed-tts-2.0-expressive"
 
 SILENCE_AFTER_INTRO = 0.8
 SILENCE_BETWEEN_REPEATS = 0.5
-SILENCE_AFTER_WORD = 1.5
+SILENCE_AFTER_WORD = 1.75
 MAX_INTROS = 30
+CONTEXT_PROMPT_VERSION = "classroom-dictation-v3"
+
+ENGLISH_CONTEXT_INSTRUCTION = (
+    "This is an elementary-school English spelling dictation. Speak the opening, "
+    "instructions, item numbers, and closing at a normal conversational pace. "
+    "Pronounce each target word or phrase slowly and clearly exactly twice. "
+    "After the second pronunciation of every target, you must remain completely "
+    "silent for about two full seconds before saying the next item number. Do not "
+    "speak a placeholder or count those two seconds aloud. "
+    "Use a patient, neutral classroom-teacher tone without dramatic expression."
+)
+
+CHINESE_CONTEXT_INSTRUCTION = (
+    "这是小学语文课堂的词语默写。开场、提示语、序号和结束语使用正常语速。"
+    "每个需要默写的目标词语放慢语速，清晰、准确地朗读两遍。"
+    "每组目标词语第二遍读完后，必须保持完整静音约两秒，再读下一个序号。"
+    "静音期间不要朗读占位词，也不要把两秒计数说出来。"
+    "使用耐心、中性、自然的课堂教师语气，不要夸张演绎。"
+)
 
 NUMBER_WORDS = [
     "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
@@ -89,34 +108,60 @@ NUMBER_WORDS = [
 
 # ─── TTS Configs ───
 ENGLISH_CONFIG = {
-    # English dictation should be neutral and context-free. The expressive
-    # Volcengine voice can add scene-like intonation to isolated words/phrases,
-    # which is misleading for spelling practice, so Edge is the default here.
     "active": "volcengine",
-    "intro_speed_rate": -10,
+    "generation_mode": "fragments",
+    "resource_id": "seed-tts-1.0",
+    "model": "seed-tts-1.0",
+    "fragment_version": "paired-target-v2-trimmed",
+    "context_prompt_version": CONTEXT_PROMPT_VERSION,
+    "context_texts": [ENGLISH_CONTEXT_INSTRUCTION],
+    "contextual_resource_id": "seed-tts-2.0",
+    "contextual_model": VOLCENGINE_TTS_MODEL,
+    "contextual_voice": "saturn_zh_female_qingyingduoduo_cs_tob",
+    "intro_speed_rate": 0,
     "word_speed_rate": -30,
-    "words_per_segment": 10,
+    "segment_speed_rate": 0,
+    "words_per_segment": MAX_INTROS,
     "output_format": "mp3",
     "voices": {
-        "volcengine": "saturn_zh_female_qingyingduoduo_cs_tob",
+        "volcengine": "en_female_skye_emo_v2_mars_bigtts",
         "edge": "en-US-JennyNeural",
     },
 }
 
 CHINESE_CONFIG = {
     "active": "volcengine",
-    "intro_speed_rate": -10,
+    "generation_mode": "fragments",
+    "resource_id": "seed-tts-1.0",
+    "model": "seed-tts-1.0",
+    "fragment_version": "paired-target-v2-trimmed",
+    "context_prompt_version": CONTEXT_PROMPT_VERSION,
+    "context_texts": [CHINESE_CONTEXT_INSTRUCTION],
+    "contextual_resource_id": "seed-tts-2.0",
+    "contextual_model": VOLCENGINE_TTS_MODEL,
+    "contextual_voice": "zh_female_yingyujiaoxue_uranus_bigtts",
+    "intro_speed_rate": 0,
     "word_speed_rate": -30,
-    "words_per_segment": 5,
+    "segment_speed_rate": 0,
+    "words_per_segment": MAX_INTROS,
     "output_format": "mp3",
     "voices": {
-        "volcengine": "zh_female_yingyujiaoxue_uranus_bigtts",
+        "volcengine": "zh_male_beijingxiaoye_emo_v2_mars_bigtts",
         "edge": "zh-CN-XiaoxiaoNeural",
     },
 }
 
 # ─── TTS Providers ───
-def _tts_volcengine(text, output_path, voice, speech_rate=None, retry_requests=False):
+def _tts_volcengine(
+    text,
+    output_path,
+    voice,
+    speech_rate=None,
+    retry_requests=False,
+    context_texts=None,
+    resource_id=None,
+    model=None,
+):
     _load_env()
 
     import requests
@@ -124,7 +169,9 @@ def _tts_volcengine(text, output_path, voice, speech_rate=None, retry_requests=F
     api_key = os.environ.get("VOLCENGINE_TTS_API_KEY", "")
     app_id = os.environ.get("VOLCENGINE_TTS_APP_ID", "")
     access_key = os.environ.get("VOLCENGINE_TTS_ACCESS_KEY", "")
-    resource_id = os.environ.get("VOLCENGINE_TTS_RESOURCE_ID", "seed-tts-2.0")
+    resource_id = resource_id or os.environ.get(
+        "VOLCENGINE_TTS_RESOURCE_ID", "seed-tts-2.0"
+    )
 
     use_api_key = bool(api_key)
     if not use_api_key and not (app_id and access_key):
@@ -143,6 +190,7 @@ def _tts_volcengine(text, output_path, voice, speech_rate=None, retry_requests=F
     }
     if use_api_key:
         headers["X-Api-Key"] = api_key
+        headers["X-Api-App-Key"] = "aGjiRDfUWi"
     else:
         headers["X-Api-App-Id"] = app_id
         headers["X-Api-Access-Key"] = access_key
@@ -154,14 +202,22 @@ def _tts_volcengine(text, output_path, voice, speech_rate=None, retry_requests=F
     if speech_rate is not None:
         audio_params["speech_rate"] = int(speech_rate)
 
+    req_params = {
+        "text": text,
+        "speaker": voice,
+        "audio_params": audio_params,
+    }
+    if model:
+        req_params["model"] = model
+    if context_texts:
+        req_params["additions"] = json.dumps(
+            {"context_texts": [str(context_texts[0])]},
+            ensure_ascii=False,
+        )
+
     payload = {
         "user": {"uid": "hermes-tts"},
-        "req_params": {
-            "text": text,
-            "speaker": voice,
-            "model": VOLCENGINE_TTS_MODEL,
-            "audio_params": audio_params,
-        },
+        "req_params": req_params,
     }
 
     max_attempts = 3 if retry_requests else 1
@@ -240,7 +296,16 @@ def _provider_order(active):
     return [active] + [name for name in PROVIDERS if name != active]
 
 
-def _tts_generate(text, output_path, active, voices, speech_rate=None):
+def _tts_generate(
+    text,
+    output_path,
+    active,
+    voices,
+    speech_rate=None,
+    context_texts=None,
+    resource_id=None,
+    model=None,
+):
     """Single TTS call with provider fallback."""
     errors = []
     for provider in _provider_order(active):
@@ -251,6 +316,9 @@ def _tts_generate(text, output_path, active, voices, speech_rate=None):
             kwargs = {"speech_rate": speech_rate}
             if provider == "volcengine":
                 kwargs["retry_requests"] = provider == active
+                kwargs["context_texts"] = context_texts
+                kwargs["resource_id"] = resource_id
+                kwargs["model"] = model
             PROVIDERS[provider](text, output_path, voices[provider], **kwargs)
             if provider != active:
                 print(f"[fallback] used {provider} instead of {active}", file=sys.stderr)
@@ -274,7 +342,7 @@ def _speech_rate_dir(root, speech_rate):
 
 def _cache_model(config):
     if config["active"] == "volcengine":
-        return VOLCENGINE_TTS_MODEL
+        return config.get("model", VOLCENGINE_TTS_MODEL)
     return config["active"]
 
 
@@ -284,7 +352,9 @@ def _cache_metadata(config, speech_rate):
         "provider": active,
         "voice": config["voices"][active],
         "model": _cache_model(config),
+        "resource_id": config.get("resource_id", ""),
         "speech_rate": int(speech_rate),
+        "fragment_version": config.get("fragment_version", ""),
     }
 
 
@@ -347,6 +417,39 @@ def _tmp_audio_path(output_path):
     return f"{root}.tmp.{os.getpid()}{ext or '.mp3'}"
 
 
+def _trim_audio_edges(path):
+    """Remove only leading/trailing silence while preserving internal pauses."""
+    trimmed_path = _tmp_audio_path(path) + ".trim.mp3"
+    if os.path.exists(trimmed_path):
+        os.unlink(trimmed_path)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-i", path,
+        "-af",
+        (
+            "silenceremove="
+            "start_periods=1:start_silence=0.05:start_threshold=-45dB:"
+            "stop_periods=1:stop_silence=0.08:stop_threshold=-45dB"
+        ),
+        "-ar", "24000",
+        "-ac", "1",
+        "-acodec", "libmp3lame",
+        "-q:a", "4",
+        trimmed_path,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if result.returncode != 0 or not _file_ready(trimmed_path):
+            raise RuntimeError(f"ffmpeg silence trim failed: {result.stderr}")
+        os.replace(trimmed_path, path)
+    finally:
+        if os.path.exists(trimmed_path):
+            os.unlink(trimmed_path)
+
+
 def _fallback_audio_path(dirs, date_compact, language, kind, label, output_format, config, speech_rate):
     fallback_provider = next((name for name in PROVIDERS if name != config["active"]), "")
     digest_payload = {
@@ -381,9 +484,12 @@ def _generate_tts_fragment(text, output_path, config, speech_rate, fallback_outp
             active=config["active"],
             voices=config["voices"],
             speech_rate=speech_rate,
+            resource_id=config.get("resource_id"),
+            model=config.get("model"),
         )
         if not _file_ready(tmp_path):
             raise RuntimeError(f"TTS produced empty file: {tmp_path}")
+        _trim_audio_edges(tmp_path)
         if actual_provider == config["active"]:
             os.replace(tmp_path, output_path)
             _write_cache_metadata(os.path.dirname(output_path), config, speech_rate)
@@ -441,6 +547,53 @@ def _intro_text(language, idx):
     raise ValueError(f"Unknown language: {language}")
 
 
+def _scene_text(language, kind):
+    texts = {
+        "english": {
+            "opening": "Let's begin the spelling dictation. Listen carefully.",
+            "continue": "Let's continue the spelling dictation.",
+            "closing": "This part is complete.",
+        },
+        "chinese": {
+            "opening": "现在开始词语默写，请仔细听。",
+            "continue": "继续词语默写。",
+            "closing": "本段听写结束。",
+        },
+    }
+    try:
+        return texts[language][kind]
+    except KeyError as exc:
+        raise ValueError(
+            f"Unknown scene text: language={language!r} kind={kind!r}"
+        ) from exc
+
+
+def _contextual_segment_text(words, language, start_idx, is_first_segment):
+    """Build one spoken classroom scene for a complete TTS segment."""
+    if language == "english":
+        opening = (
+            "Let's begin the spelling dictation. Listen carefully."
+            if is_first_segment
+            else "Let's continue the spelling dictation."
+        )
+        items = []
+        for offset, word in enumerate(words):
+            idx = start_idx + offset
+            spoken = _tts_input_text(word, language).rstrip(".!?")
+            items.append(f"Number {NUMBER_WORDS[idx - 1]}. {spoken}. {spoken}...")
+        return "\n\n".join([opening, *items, "This part is complete."])
+
+    if language == "chinese":
+        opening = "现在开始词语听写，请仔细听。" if is_first_segment else "继续词语听写。"
+        items = []
+        for offset, word in enumerate(words):
+            idx = start_idx + offset
+            items.append(f"第{_chinese_number(idx)}个词。{word}。{word}。……")
+        return "\n\n".join([opening, *items, "本段听写结束。"])
+
+    raise ValueError(f"Unknown language: {language}")
+
+
 def _ensure_intros_cached(config, dirs, language, date_compact, count):
     paths = {}
     generated = 0
@@ -473,6 +626,37 @@ def _ensure_intros_cached(config, dirs, language, date_compact, count):
     return paths
 
 
+def _ensure_scene_cached(config, dirs, language, date_compact):
+    paths = {}
+    for kind in ("opening", "continue", "closing"):
+        path = os.path.join(
+            dirs["intros"], f"scene_{language}_{kind}.{config['output_format']}"
+        )
+        fallback_path = _fallback_audio_path(
+            dirs,
+            date_compact,
+            language,
+            "scene",
+            kind,
+            config["output_format"],
+            config,
+            config["intro_speed_rate"],
+        )
+        _, actual_provider = _generate_tts_fragment(
+            _scene_text(language, kind),
+            path,
+            config,
+            config["intro_speed_rate"],
+            fallback_path,
+        )
+        paths[kind] = (
+            fallback_path
+            if actual_provider and actual_provider != config["active"]
+            else path
+        )
+    return paths
+
+
 def _word_audio_path(dirs, word, output_format):
     return os.path.join(dirs["words"], f"{_fragment_name(word)}.{output_format}")
 
@@ -486,6 +670,15 @@ def _tts_input_text(text, language):
     if language == "english" and any(ch.isspace() for ch in text) and text[-1:] not in ".!?":
         return f"{text}."
     return text
+
+
+def _paired_word_text(word, language):
+    spoken = _tts_input_text(word, language).rstrip(".!?。！？")
+    if language == "english":
+        return f"{spoken}. {spoken}."
+    if language == "chinese":
+        return f"{spoken}。{spoken}。"
+    raise ValueError(f"Unknown language: {language}")
 
 
 def _ensure_words_cached(words, config, dirs, language, date_compact):
@@ -508,7 +701,7 @@ def _ensure_words_cached(words, config, dirs, language, date_compact):
             config["word_speed_rate"],
         )
         was_generated, actual_provider = _generate_tts_fragment(
-            _tts_input_text(word, language),
+            _paired_word_text(word, language),
             path,
             config,
             config["word_speed_rate"],
@@ -519,7 +712,7 @@ def _ensure_words_cached(words, config, dirs, language, date_compact):
         paths[word] = fallback_path if actual_provider and actual_provider != config["active"] else path
 
     cached = len(seen) - generated
-    print(f"  Words: generated {generated}, cached {cached}", file=sys.stderr)
+    print(f"  Paired words: generated {generated}, cached {cached}", file=sys.stderr)
     return paths
 
 
@@ -616,8 +809,120 @@ def _concat_fragments(fragment_paths, output_path):
 
 
 # ─── Main Audio Generation ───
+def _contextual_segment_path(dirs, prefix, date_compact, batch_index, text, config):
+    digest_payload = {
+        "text": text,
+        "provider": config["active"],
+        "voice": config["voices"][config["active"]],
+        "model": _cache_model(config),
+        "speech_rate": int(config.get("segment_speed_rate", 0)),
+        "prompt_version": config.get("context_prompt_version", CONTEXT_PROMPT_VERSION),
+        "context_texts": config.get("context_texts", []),
+    }
+    digest = hashlib.sha1(
+        json.dumps(digest_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+    filename = f"{prefix}_{date_compact}_{batch_index}_{digest}.{config['output_format']}"
+    return os.path.join(dirs["segments"], filename)
+
+
+def _generate_contextual_audio(words, config, prefix, language, date_compact, dirs):
+    output_paths = []
+    batches = _chunk_words(words, config["words_per_segment"])
+    for batch_index, batch in enumerate(batches, start=1):
+        start_idx = (batch_index - 1) * config["words_per_segment"] + 1
+        text = _contextual_segment_text(
+            batch,
+            language,
+            start_idx,
+            is_first_segment=batch_index == 1,
+        )
+        output_path = _contextual_segment_path(
+            dirs, prefix, date_compact, batch_index, text, config
+        )
+        if _file_ready(output_path):
+            print(f"  Segment {batch_index}: contextual cache hit", file=sys.stderr)
+            output_paths.append(output_path)
+            continue
+
+        tmp_path = _tmp_audio_path(output_path)
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        try:
+            actual_provider = _tts_generate(
+                text,
+                tmp_path,
+                active=config["active"],
+                voices=config["voices"],
+                speech_rate=config.get("segment_speed_rate", 0),
+                context_texts=config.get("context_texts"),
+                resource_id=config.get("resource_id"),
+                model=config.get("model"),
+            )
+            if not _file_ready(tmp_path):
+                raise RuntimeError(f"TTS produced empty file: {tmp_path}")
+            os.replace(tmp_path, output_path)
+            print(
+                f"  Segment {batch_index}: generated {len(batch)} words "
+                f"in one {actual_provider} request",
+                file=sys.stderr,
+            )
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        output_paths.append(output_path)
+    return output_paths
+
+
+def _generate_fragment_audio(words, config, prefix, language, date_compact, dirs):
+    """Generate normal-speed prompts and slow paired targets, then concatenate."""
+    intro_paths = _ensure_intros_cached(config, dirs, language, date_compact, len(words))
+    scene_paths = _ensure_scene_cached(config, dirs, language, date_compact)
+    word_paths = _ensure_words_cached(words, config, dirs, language, date_compact)
+    silence_paths = _ensure_silence_files(dirs)
+
+    after_intro_ms = int(round(SILENCE_AFTER_INTRO * 1000))
+    after_word_ms = int(round(SILENCE_AFTER_WORD * 1000))
+    output_paths = []
+
+    for batch_index, batch in enumerate(_chunk_words(words, config["words_per_segment"]), start=1):
+        filename = f"{prefix}_{date_compact}_{batch_index}.{config['output_format']}"
+        output_path = os.path.join(dirs["segments"], filename)
+        start_idx = (batch_index - 1) * config["words_per_segment"] + 1
+
+        fragment_paths = [
+            scene_paths["opening" if batch_index == 1 else "continue"],
+            silence_paths[after_intro_ms],
+        ]
+        for offset, word in enumerate(batch):
+            word_idx = start_idx + offset
+            fragment_paths.extend([
+                intro_paths[word_idx],
+                silence_paths[after_intro_ms],
+                word_paths[word],
+                silence_paths[after_word_ms],
+            ])
+        fragment_paths.append(scene_paths["closing"])
+
+        print(f"  Segment {batch_index}: {len(batch)} words, {len(fragment_paths)} fragments", file=sys.stderr)
+        _concat_fragments(fragment_paths, output_path)
+        output_paths.append(output_path)
+    return output_paths
+
+
+def _config_for_mode(config, mode):
+    effective = dict(config)
+    effective["voices"] = dict(config["voices"])
+    if mode == "contextual-segment":
+        effective["resource_id"] = config.get("contextual_resource_id", "seed-tts-2.0")
+        effective["model"] = config.get("contextual_model", VOLCENGINE_TTS_MODEL)
+        if config.get("contextual_voice"):
+            effective["voices"][effective["active"]] = config["contextual_voice"]
+    return effective
+
+
 def generate_dictation_audio(words, config, prefix, language, date_compact=None):
-    """Generate dictation audio from cached fragments."""
+    """Generate TTS 1.0 fragments by default, or a contextual TTS 2.0 segment."""
     words = [str(w).strip() for w in words if w is not None and str(w).strip()]
     if not words:
         return []
@@ -626,45 +931,18 @@ def generate_dictation_audio(words, config, prefix, language, date_compact=None)
     if len(words) > MAX_INTROS:
         raise ValueError(f"Dictation generation supports up to {MAX_INTROS} words; got {len(words)}")
 
-    output_format = config["output_format"]
     if date_compact is None:
         cst = ZoneInfo("Asia/Shanghai")
         date_compact = datetime.datetime.now(cst).date().isoformat().replace("-", "")
 
+    mode = config.get("generation_mode", "fragments")
+    config = _config_for_mode(config, mode)
     dirs = _cache_dirs(config)
-    intro_paths = _ensure_intros_cached(config, dirs, language, date_compact, len(words))
-    word_paths = _ensure_words_cached(words, config, dirs, language, date_compact)
-    silence_paths = _ensure_silence_files(dirs)
-
-    after_intro_ms = int(round(SILENCE_AFTER_INTRO * 1000))
-    between_repeats_ms = int(round(SILENCE_BETWEEN_REPEATS * 1000))
-    after_word_ms = int(round(SILENCE_AFTER_WORD * 1000))
-
-    output_paths = []
-
-    for batch_index, batch in enumerate(_chunk_words(words, config["words_per_segment"]), start=1):
-        filename = f"{prefix}_{date_compact}_{batch_index}.{output_format}"
-        output_path = os.path.join(dirs["segments"], filename)
-        start_idx = (batch_index - 1) * config["words_per_segment"] + 1
-
-        fragment_paths = []
-        for offset, word in enumerate(batch):
-            word_idx = start_idx + offset
-            fragment_paths.extend([
-                intro_paths[word_idx],
-                silence_paths[after_intro_ms],
-                word_paths[word],
-                silence_paths[between_repeats_ms],
-                word_paths[word],
-                silence_paths[after_word_ms],
-            ])
-
-        print(f"  Segment {batch_index}: {len(batch)} words, {len(fragment_paths)} fragments", file=sys.stderr)
-        _concat_fragments(fragment_paths, output_path)
-
-        output_paths.append(output_path)
-
-    return output_paths
+    if mode == "contextual-segment":
+        return _generate_contextual_audio(words, config, prefix, language, date_compact, dirs)
+    if mode == "fragments":
+        return _generate_fragment_audio(words, config, prefix, language, date_compact, dirs)
+    raise ValueError(f"Unknown generation mode: {mode!r}")
 
 
 def fetch_due_words(category, limit=30):
@@ -766,11 +1044,17 @@ def _parse_generate_args():
     parser.add_argument("--language", required=True, choices=["english", "chinese"],
                         help="Dictation language")
     parser.add_argument("--words-per-segment", type=_positive_int, default=None,
-                        help="Words per audio segment (default: 10 for english, 5 for chinese)")
+                        help="Words per audio segment (default: all requested words, up to 30)")
     parser.add_argument("--prefix", default=None,
                         help="Output filename prefix (default: eng_ or chn_ + timestamp)")
     parser.add_argument("--voice", default=None,
                         help="Override voice ID (optional)")
+    parser.add_argument(
+        "--generation-mode",
+        choices=["contextual-segment", "fragments"],
+        default=None,
+        help="TTS strategy (default: TTS 1.0 fragments; contextual-segment uses TTS 2.0)",
+    )
     return parser.parse_args()
 
 
@@ -832,10 +1116,13 @@ def _cli_generate(args=None):
 
     if args.words_per_segment is not None:
         config["words_per_segment"] = args.words_per_segment
+    if args.generation_mode is not None:
+        config["generation_mode"] = args.generation_mode
 
     if args.voice:
         config["voices"] = dict(config["voices"])
         config["voices"][config["active"]] = args.voice
+        config["contextual_voice"] = args.voice
 
     cst = ZoneInfo("Asia/Shanghai")
     date_compact = datetime.datetime.now(cst).date().isoformat().replace("-", "")

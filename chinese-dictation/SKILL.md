@@ -18,7 +18,7 @@ Runtime data and credentials must come from environment variables or a local `.e
 1. Read the configured Chinese profile file if `DICTATION_CHINESE_PROFILE` is set.
 2. Determine whether the user wants due review, a full lesson, or cross-lesson sampling.
 3. For full lessons, validate the word count before generating audio.
-4. Generate audio with `pregenerate_dictation.py generate`.
+4. Generate TTS 1.0 split-and-concatenated audio with `pregenerate_dictation.py generate`.
 5. Grade handwriting conservatively, then ask the caregiver to confirm uncertain or suspicious items before submitting review.
 6. Submit one `review` covering the full session.
 
@@ -30,7 +30,7 @@ Runtime data and credentials must come from environment variables or a local `.e
 | Full lesson | "完整词语", "全部词语", "第X课所有词", "课本上的词" | `list --category chinese --unit "L..."` |
 | Cross-lesson sample | "从第X课到第Y课抽N个", "这几课随机抽N个" | List each lesson, shuffle, take N |
 
-Default batch size is 15 words unless the user or profile says otherwise. Default Chinese audio grouping is 5 words per segment.
+Default batch size is 15 words unless the user or profile says otherwise. Generate one final audio file for the complete requested batch; the generator supports up to 30 words per call.
 
 ## Due Review
 
@@ -72,8 +72,7 @@ When the user gives several lessons plus a total target smaller than the full li
 ```bash
 python3 ../shared/dictation/scripts/pregenerate_dictation.py generate \
   --words '["乌黑","活泼","春日","轻风","洒落"]' \
-  --language chinese \
-  --words-per-segment 5
+  --language chinese
 ```
 
 The command prints absolute audio paths on stdout, one per line. Send each generated file as:
@@ -85,6 +84,8 @@ MEDIA:/absolute/path/to/audio.mp3
 Use terminal/CLI generation in gateway channels; avoid dynamic `execute_code` for audio generation.
 
 For TTS details and gateway pitfalls, read `references/tts-and-gateway.md`.
+
+The default `fragments` mode uses TTS 1.0. Generate the opening, item numbers, and closing at normal speed; generate each target as one slow paired utterance such as `乌黑。乌黑。`; insert deterministic silence; then concatenate everything into one final file. Use `--generation-mode contextual-segment` only to fall back to the softer TTS 2.0 whole-context behavior.
 
 ## Grading Handwritten Chinese
 
@@ -127,4 +128,3 @@ python3 ../shared/dictation/scripts/vocab_manager.py add \
 After adding, list the unit and compare with the confirmed count.
 
 To correct a wrong stored word, delete the wrong word with confirmation and add the corrected word. Do not leave duplicate variants unless both are valid textbook words.
-
